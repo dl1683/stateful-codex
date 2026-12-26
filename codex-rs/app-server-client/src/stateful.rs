@@ -29,6 +29,10 @@ use thiserror::Error;
 use crate::AppServerRequestHandle;
 use crate::TypedRequestError;
 
+/// Longest run goal the host accepts, in UTF-8 bytes. Checked here so an over-long prompt
+/// fails before any session or thread is started.
+const MAX_STATEFUL_GOAL_BYTES: usize = 16 * 1024;
+
 pub const DEFAULT_STATEFUL_MAX_CONTINUATIONS: u32 = 24;
 pub const DEFAULT_STATEFUL_MAX_ELAPSED_SECONDS: u32 = 14_400;
 static NEXT_STATEFUL_RUN_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -57,6 +61,9 @@ impl StatefulStartup {
         let goal = goal.into().trim().to_string();
         if goal.is_empty() {
             return Err(StatefulStartupError::EmptyGoal);
+        }
+        if goal.len() > MAX_STATEFUL_GOAL_BYTES {
+            return Err(StatefulStartupError::GoalTooLong { bytes: goal.len() });
         }
         Ok(Self {
             project_id,
@@ -348,6 +355,11 @@ pub enum StatefulStartupError {
     #[error("a --stateful run mode requires a non-empty goal prompt")]
     EmptyGoal,
     #[error(
+        "the --stateful prompt is {bytes} bytes, over the {MAX_STATEFUL_GOAL_BYTES}-byte limit; \
+         shorten it, or save the details to a file and ask Codex to read that file"
+    )]
+    GoalTooLong { bytes: usize },
+    #[error(
         "--stateful ask starts a new thread; resume the thread without --stateful, it keeps its project"
     )]
     AskOnResume,
@@ -373,4 +385,28 @@ pub enum StatefulStartupError {
         #[source]
         source: TypedRequestError,
     },
+}
+
+#[cfg(test)]
+mod goal_length_tests {
+    use super::*;
+
+    fn start(goal: String) -> Result<StatefulStartup, StatefulStartupError> {
+        StatefulStartup::new(StatefulWorkflowMode::Autonomous, None, goal)
+    }
+
+    #[test]
+    fn accepts_a_goal_at_the_limit_after_trimming() {
+        let goal = format!("  {}  ", "x".repeat(MAX_STATEFUL_GOAL_BYTES));
+        assert!(start(goal).is_ok());
+    }
+
+    #[test]
+    fn rejects_a_goal_over_the_limit_counting_bytes() {
+        let goal = "\u{e9}".repeat(MAX_STATEFUL_GOAL_BYTES / 2 + 1);
+        assert!(matches!(
+            start(goal),
+            Err(StatefulStartupError::GoalTooLong { bytes }) if bytes == MAX_STATEFUL_GOAL_BYTES + 2
+        ));
+    }
 }
